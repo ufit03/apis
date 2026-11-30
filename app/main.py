@@ -1,21 +1,33 @@
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
-from typing import Set
+from datetime import datetime
+from typing import Any, Dict, Optional, Set
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.hardware import PneumaticHardwareController
 from app.schemas import (
-    AutoModeRequest,
-    OverpressureThresholdRequest,
-    PumpControlRequest,
+    AnomaliesResponse,
+    AnomalyAckRequest,
+    AnomalyAckResponse,
+    CalibrationRequest,
+    CalibrationResponse,
+    LatestSensorResponse,
     SensorPayload,
-    SystemStatusSnapshot,
-    ValveControlRequest,
+    SocketAdjustRequest,
+    SocketAdjustResponse,
+    SocketLogsResponse,
+    SocketMode,
+    SocketModeRequest,
+    SocketModeResponse,
+    SystemHealthResponse,
+    ThresholdsRequest,
 )
-from app.serial_reader import AsyncSerialReader
+from app.serial_reader import AsyncUARTReader
+from app.store import UFitStore, utc_now_iso
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 
 class ConnectionManager:
-    """WebSocket 클라이언트 연결 관리 및 JSON 브로드캐스트."""
+    """WebSocket 클라이언트 연결 관리 및 타입별 이벤트 JSON 브로드캐스트."""
 
     def __init__(self) -> None:
         self.active_connections: Set[WebSocket] = set()
@@ -37,11 +49,18 @@ class ConnectionManager:
     def disconnect(self, websocket: WebSocket) -> None:
         self.active_connections.discard(websocket)
 
-    async def broadcast_json(self, data: dict) -> None:
+    async def broadcast_event(self, event_type: str, payload: Dict[str, Any]) -> None:
+        if not self.active_connections:
+            return
+        envelope = {
+            "type": event_type,
+            "timestamp": utc_now_iso(),
+            "payload": payload,
+        }
         dead: list[WebSocket] = []
         for ws in list(self.active_connections):
             try:
-                await ws.send_json(data)
+                await ws.send_json(envelope)
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -49,71 +68,112 @@ class ConnectionManager:
 
 
 ws_manager = ConnectionManager()
+store: UFitStore
 hardware: PneumaticHardwareController
-serial_reader: AsyncSerialReader
+uart_reader: AsyncUARTReader
+event_queue: asyncio.Queue[tuple[str, Dict[str, Any]]]
+main_loop: Optional[asyncio.AbstractEventLoop] = None
 
 
-def build_status_snapshot() -> SystemStatusSnapshot:
-    hw_state = hardware.get_state_dict()
-    return SystemStatusSnapshot(
-        **hw_state,
-        serial_connected=serial_reader.connected,
-        serial_port=serial_reader.port_name,
-        sensor_data=serial_reader.latest_data,
-        last_sensor_timestamp=serial_reader.last_timestamp,
-    )
+def _enqueue_ws_event(event_type: str, payload: Dict[str, Any]) -> None:
+    if main_loop is not None and not main_loop.is_closed():
+        main_loop.call_soon_threadsafe(event_queue.put_nowait, (event_type, payload))
 
 
-async def _ws_broadcast_loop() -> None:
-    """50ms 주기로 WebSocket 클라이언트에 실시간 상태 브로드캐스트."""
+async def _ws_telemetry_loop() -> None:
+    """WS-01: 0.2초(5Hz) 주기로 TELEMETRY 이벤트 스트리밍."""
     while True:
         try:
-            if ws_manager.active_connections:
-                snapshot = build_status_snapshot()
-                await ws_manager.broadcast_json(snapshot.model_dump(mode="json"))
-            await asyncio.sleep(0.05)
+            if ws_manager.active_connections and uart_reader.latest_data is not None:
+                sensor = uart_reader.latest_data
+                hw_status = hardware.get_status_dict()
+                avg_p = int(sum(sensor.fsr) / len(sensor.fsr)) if sensor.fsr else 0
+                await ws_manager.broadcast_event(
+                    "TELEMETRY",
+                    {
+                        "fsr": sensor.fsr,
+                        "imu": sensor.imu.model_dump(mode="json"),
+                        "current_pressure": avg_p,
+                        "mode": hw_status["mode"].value,
+                    },
+                )
+            await asyncio.sleep(0.2)
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("WebSocket 브로드캐스트 루프 오류")
-            await asyncio.sleep(0.2)
+            logger.exception("WebSocket TELEMETRY 루프 오류")
+            await asyncio.sleep(0.5)
+
+
+async def _ws_event_dispatcher_loop() -> None:
+    """WS-02/03/04: 이벤트 큐를 소비하여 즉시 WebSocket으로 브로드캐스트."""
+    while True:
+        try:
+            event_type, payload = await event_queue.get()
+            await ws_manager.broadcast_event(event_type, payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("WebSocket 이벤트 디스패처 오류")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global hardware, serial_reader
+    global store, hardware, uart_reader, event_queue, main_loop
 
-    hardware = PneumaticHardwareController()
+    main_loop = asyncio.get_running_loop()
+    event_queue = asyncio.Queue()
+    store = UFitStore()
+    hardware = PneumaticHardwareController(store=store, on_event=_enqueue_ws_event)
 
     def on_sensor_data(payload: SensorPayload) -> None:
-        hardware.process_sensor_readings(payload.fsr)
+        hardware.process_sensor_readings(payload.fsr, tact_switch=payload.tact_switch)
 
-    serial_reader = AsyncSerialReader(baudrate=115200, on_sensor_data=on_sensor_data)
-    await serial_reader.start()
+    def on_connection_change(connected: bool, port: Optional[str]) -> None:
+        hw_status = hardware.get_status_dict()
+        _enqueue_ws_event(
+            "SYSTEM_STATUS",
+            {
+                "esp32_connected": connected,
+                "mode": hw_status["mode"].value,
+                "reason": "UART_CONNECTED" if connected else "UART_DISCONNECTED",
+            },
+        )
 
-    broadcast_task = asyncio.create_task(_ws_broadcast_loop(), name="ws-broadcast-loop")
-    logger.info("스마트 공압 소켓 제어 백엔드 기동 완료")
+    uart_reader = AsyncUARTReader(
+        baudrate=115200,
+        on_sensor_data=on_sensor_data,
+        on_connection_change=on_connection_change,
+    )
+    await uart_reader.start()
+
+    telemetry_task = asyncio.create_task(_ws_telemetry_loop(), name="ws-telemetry-loop")
+    dispatcher_task = asyncio.create_task(_ws_event_dispatcher_loop(), name="ws-event-dispatcher")
+    logger.info("U:FIT 스마트 공압 소켓 제어 백엔드 기동 완료")
 
     try:
         yield
     finally:
-        broadcast_task.cancel()
-        try:
-            await broadcast_task
-        except asyncio.CancelledError:
-            pass
-        await serial_reader.stop()
+        telemetry_task.cancel()
+        dispatcher_task.cancel()
+        for t in (telemetry_task, dispatcher_task):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+        await uart_reader.stop()
         hardware.close()
-        logger.info("스마트 공압 소켓 제어 백엔드 종료 완료")
+        store.close()
+        main_loop = None
+        logger.info("U:FIT 스마트 공압 소켓 제어 백엔드 종료 완료")
 
 
 app = FastAPI(
-    title="Smart Pneumatic Socket Control API",
-    version="1.0.0",
+    title="U:FIT Smart Pneumatic Socket Control API",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
-# 프론트엔드 연동을 위한 CORS 전체 허용
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -123,50 +183,21 @@ app.add_middleware(
 )
 
 
+def _parse_iso(dt_str: str) -> datetime:
+    return datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
+
+
+# --- 기본 헬스 & 비상정지 안전 API ---
+
 @app.get("/health")
 async def health_check() -> dict:
     return {"status": "ok"}
 
 
-@app.get("/api/status", response_model=SystemStatusSnapshot)
-async def get_status() -> SystemStatusSnapshot:
-    return build_status_snapshot()
-
-
-@app.post("/api/control/pump")
-async def control_pump(req: PumpControlRequest) -> dict:
-    ok, msg = hardware.set_pump(req.resolved_power())
-    if not ok:
-        raise HTTPException(status_code=423, detail=msg)
-    return {"ok": True, "message": msg, "status": build_status_snapshot().model_dump(mode="json")}
-
-
-@app.post("/api/control/valve")
-async def control_valve(req: ValveControlRequest) -> dict:
-    ok, msg = hardware.set_valve(req.open)
-    if not ok:
-        raise HTTPException(status_code=423, detail=msg)
-    return {"ok": True, "message": msg, "status": build_status_snapshot().model_dump(mode="json")}
-
-
-@app.post("/api/control/auto")
-async def control_auto_mode(req: AutoModeRequest) -> dict:
-    ok, msg = hardware.set_auto_mode(req.enabled, target_fsr=req.target_fsr, hysteresis=req.hysteresis)
-    if not ok:
-        raise HTTPException(status_code=400 if "target_fsr" in msg else 423, detail=msg)
-    return {"ok": True, "message": msg, "status": build_status_snapshot().model_dump(mode="json")}
-
-
-@app.post("/api/settings/overpressure")
-async def set_overpressure_threshold(req: OverpressureThresholdRequest) -> dict:
-    hardware.set_overpressure_threshold(req.threshold)
-    return {"ok": True, "threshold": req.threshold, "status": build_status_snapshot().model_dump(mode="json")}
-
-
 @app.post("/api/emergency-stop")
 async def emergency_stop() -> dict:
     hardware.trigger_emergency_stop("소프트웨어 비상정지 API 호출")
-    return {"ok": True, "message": "비상정지 작동 완료", "status": build_status_snapshot().model_dump(mode="json")}
+    return {"ok": True, "message": "비상정지 작동 완료", "status": hardware.get_status_dict()}
 
 
 @app.post("/api/reset")
@@ -174,17 +205,177 @@ async def reset_system() -> dict:
     ok, msg = hardware.reset_emergency_stop()
     if not ok:
         raise HTTPException(status_code=409, detail=msg)
-    return {"ok": True, "message": msg, "status": build_status_snapshot().model_dump(mode="json")}
+    return {"ok": True, "message": msg, "status": hardware.get_status_dict()}
+
+
+# --- Notion API-01 ~ API-09 ---
+
+@app.get("/api/v1/sensors/latest", response_model=LatestSensorResponse)
+async def get_latest_sensors() -> LatestSensorResponse:
+    if uart_reader.latest_data is None or uart_reader.last_rx_iso is None:
+        raise HTTPException(status_code=404, detail={"code": "NO_SENSOR_DATA", "message": "수신된 센서 데이터가 없습니다."})
+    return LatestSensorResponse(
+        fsr=uart_reader.latest_data.fsr,
+        imu=uart_reader.latest_data.imu,
+        updated_at=uart_reader.last_rx_iso,
+    )
+
+
+@app.patch("/api/v1/socket/mode", response_model=SocketModeResponse)
+async def update_socket_mode(req: SocketModeRequest) -> SocketModeResponse:
+    try:
+        mode = SocketMode(req.mode)
+    except ValueError:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_MODE", "message": "AUTO 또는 MANUAL만 허용됩니다."})
+
+    try:
+        hardware.set_mode(mode, reason="API_MODE_CHANGE")
+    except PermissionError as exc:
+        raise HTTPException(status_code=423, detail={"code": "EMERGENCY_STOP", "message": str(exc)})
+
+    await uart_reader.send_command({"cmd": "SET_MODE", "mode": mode.value})
+    return SocketModeResponse(mode=mode, changed_at=utc_now_iso())
+
+
+@app.post("/api/v1/socket/adjust", response_model=SocketAdjustResponse, status_code=status.HTTP_202_ACCEPTED)
+async def adjust_socket(req: SocketAdjustRequest) -> SocketAdjustResponse:
+    try:
+        cmd_id, cmd_status = hardware.start_manual_adjust(req.action, req.target_pressure)
+    except PermissionError as exc:
+        raise HTTPException(status_code=423, detail={"code": "EMERGENCY_STOP", "message": str(exc)})
+    except RuntimeError:
+        raise HTTPException(status_code=409, detail={"code": "AUTO_MODE_ACTIVE", "message": "자동 모드 중에는 수동 조작을 할 수 없습니다."})
+    except ValueError:
+        raise HTTPException(status_code=400, detail={"code": "PRESSURE_LIMIT_EXCEEDED", "message": "안전 최대 압력을 초과했습니다."})
+
+    return SocketAdjustResponse(
+        command_id=cmd_id,
+        status=cmd_status,
+        target_pressure=req.target_pressure,
+    )
+
+
+@app.get("/api/v1/socket/logs", response_model=SocketLogsResponse)
+async def get_socket_logs(
+    from_dt: Optional[str] = Query(default=None, alias="from"),
+    to_dt: Optional[str] = Query(default=None, alias="to"),
+    limit: int = Query(default=50, ge=1, le=500),
+) -> SocketLogsResponse:
+    try:
+        parsed_from = _parse_iso(from_dt) if from_dt else None
+        parsed_to = _parse_iso(to_dt) if to_dt else None
+        if parsed_from and parsed_to and parsed_from > parsed_to:
+            raise ValueError("from > to")
+    except ValueError:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_DATE_RANGE", "message": "조회 기간 파라미터가 올바르지 않습니다."})
+
+    items = store.get_socket_logs(from_iso=from_dt, to_iso=to_dt, limit=limit)
+    return SocketLogsResponse(items=items)
+
+
+@app.get("/api/v1/anomalies", response_model=AnomaliesResponse)
+async def get_anomalies(
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    limit: int = Query(default=20, ge=1, le=200),
+) -> AnomaliesResponse:
+    if status_filter not in (None, "UNRESOLVED", "RESOLVED"):
+        raise HTTPException(status_code=400, detail={"code": "INVALID_STATUS_FILTER", "message": "UNRESOLVED 또는 RESOLVED만 허용됩니다."})
+    items = store.get_anomalies(status=status_filter, limit=limit)
+    return AnomaliesResponse(items=items)
+
+
+@app.patch("/api/v1/anomalies/{alert_id}/ack", response_model=AnomalyAckResponse)
+async def ack_anomaly(alert_id: int, req: AnomalyAckRequest) -> AnomalyAckResponse:
+    updated = store.ack_anomaly(alert_id)
+    if updated is None:
+        raise HTTPException(status_code=404, detail={"code": "ALERT_NOT_FOUND", "message": "존재하지 않는 경고 ID입니다."})
+
+    buzzer_muted = False
+    if req.mute_buzzer:
+        hardware.mute_buzzer()
+        await uart_reader.send_command({"cmd": "MUTE_BUZZER"})
+        buzzer_muted = True
+
+    return AnomalyAckResponse(alert_id=alert_id, resolved=True, buzzer_muted=buzzer_muted)
+
+
+@app.post("/api/v1/calibration", response_model=CalibrationResponse, status_code=status.HTTP_201_CREATED)
+async def create_calibration(req: CalibrationRequest) -> CalibrationResponse:
+    if len(req.baseline_fsr) != 4:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_CHANNEL_COUNT", "message": "4채널 FSR 데이터가 필요합니다."})
+
+    saved = store.add_calibration(req.baseline_fsr, note=req.note)
+    hardware.set_calibration_target(req.baseline_fsr)
+    return CalibrationResponse(**saved)
+
+
+@app.get("/api/v1/calibration/thresholds")
+async def get_thresholds() -> dict:
+    return store.get_thresholds()
+
+
+@app.put("/api/v1/calibration/thresholds")
+async def update_thresholds(req: ThresholdsRequest) -> dict:
+    if req.over_pressure_threshold > req.max_safe_pressure:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "UNPROCESSABLE_THRESHOLD", "message": "경고 임계치가 최대 안전 압력보다 높을 수 없습니다."},
+        )
+    updated = store.update_thresholds(
+        max_safe_pressure=req.max_safe_pressure,
+        over_pressure_threshold=req.over_pressure_threshold,
+        tolerance=req.tolerance,
+        sensitivity=req.sensitivity.value,
+    )
+    return {"updated": True, "thresholds": updated}
+
+
+@app.get("/api/v1/system/health", response_model=SystemHealthResponse)
+async def get_system_health() -> SystemHealthResponse:
+    rx_timed_out = (
+        uart_reader.last_rx_timestamp is not None
+        and (time.time() - uart_reader.last_rx_timestamp) > 5.0
+    )
+    if not uart_reader.connected or rx_timed_out:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "DEVICE_OFFLINE", "message": "ESP32 UART 시리얼 연결이 오프라인 상태입니다."},
+        )
+
+    hw_status = hardware.get_status_dict()
+    battery_v = uart_reader.latest_data.battery_voltage if uart_reader.latest_data else None
+    actuator_status = "EMERGENCY_STOP" if hw_status["emergency_stop_locked"] else "READY"
+
+    return SystemHealthResponse(
+        uart_connected=uart_reader.connected,
+        uart_port=uart_reader.port_name,
+        last_serial_rx=uart_reader.last_rx_iso,
+        actuator_status=actuator_status,
+        battery_voltage=battery_v,
+        gpio_backend=hw_status["gpio_backend"],
+        state=hw_status["state"],
+        mode=hw_status["mode"],
+        emergency_stop_locked=hw_status["emergency_stop_locked"],
+    )
 
 
 @app.websocket("/ws/stream")
 async def websocket_stream(websocket: WebSocket) -> None:
     await ws_manager.connect(websocket)
     try:
-        # 연결 즉시 현재 상태 스냅샷 전송
-        await websocket.send_json(build_status_snapshot().model_dump(mode="json"))
+        hw_status = hardware.get_status_dict()
+        await websocket.send_json(
+            {
+                "type": "SYSTEM_STATUS",
+                "timestamp": utc_now_iso(),
+                "payload": {
+                    "esp32_connected": uart_reader.connected,
+                    "mode": hw_status["mode"].value,
+                    "reason": "WS_CONNECTED",
+                },
+            }
+        )
         while True:
-            # 클라이언트 연결 유지 및 ping/수신 대기
             await websocket.receive_text()
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)

@@ -1,6 +1,6 @@
 from enum import Enum
-from typing import Any, Dict, Optional
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class SystemState(str, Enum):
@@ -11,58 +11,132 @@ class SystemState(str, Enum):
     EMERGENCY_STOP = "EMERGENCY_STOP"
 
 
-class SensorPayload(BaseModel):
-    """ESP32 시리얼 JSON 페이로드 (io32, mpu6050 등 추가 필드 유연 허용)."""
+class SocketMode(str, Enum):
+    AUTO = "AUTO"
+    MANUAL = "MANUAL"
+
+
+class AdjustAction(str, Enum):
+    INFLATE = "INFLATE"
+    DEFLATE = "DEFLATE"
+    HOLD = "HOLD"
+
+
+class SensitivityLevel(str, Enum):
+    LOW = "LOW"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+
+
+class ImuData(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    fsr: Dict[str, int] = Field(default_factory=lambda: {"io33": 0, "io34": 0, "io35": 0})
-    volt: Dict[str, float] = Field(default_factory=lambda: {"io33": 0.0, "io34": 0.0, "io35": 0.0})
-    mpu6050: Optional[Dict[str, Any]] = None
+    pitch: float = 0.0
+    roll: float = 0.0
+    gait_symmetry: float = 100.0
 
 
-class PumpControlRequest(BaseModel):
-    power: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="펌프 PWM 출력 (0.0 ~ 1.0)")
-    on: Optional[bool] = Field(default=None, description="펌프 단순 On/Off (power 미지정 시 사용)")
+class SensorPayload(BaseModel):
+    """ESP32 UART JSON 페이로드 (io32, mpu6050 등 추가 필드 유연 허용)."""
+    model_config = ConfigDict(extra="allow")
 
-    @model_validator(mode="after")
-    def validate_fields(self) -> "PumpControlRequest":
-        if self.power is None and self.on is None:
-            raise ValueError("power 또는 on 중 하나는 반드시 지정해야 합니다.")
-        return self
-
-    def resolved_power(self) -> float:
-        if self.power is not None:
-            return self.power
-        return 1.0 if self.on else 0.0
+    fsr: List[int] = Field(default_factory=lambda: [0, 0, 0, 0])
+    raw_fsr: Dict[str, int] = Field(default_factory=dict)
+    volt: Dict[str, float] = Field(default_factory=dict)
+    imu: ImuData = Field(default_factory=ImuData)
+    battery_voltage: Optional[float] = None
+    tact_switch: Optional[bool] = None
 
 
-class ValveControlRequest(BaseModel):
-    open: bool = Field(..., description="솔레노이드 밸브 열림(배기) 여부")
+# --- Notion API-01 ~ API-09 스키마 ---
+
+class LatestSensorResponse(BaseModel):
+    fsr: List[int]
+    imu: ImuData
+    updated_at: str
 
 
-class AutoModeRequest(BaseModel):
-    enabled: bool = Field(..., description="자동 압력 유지 모드 활성화 여부")
-    target_fsr: Optional[int] = Field(default=None, ge=0, le=4095, description="목표 FSR 압력값")
-    hysteresis: int = Field(default=80, ge=10, le=1000, description="히스테리시스 허용 오차")
+class SocketModeRequest(BaseModel):
+    mode: str = Field(..., description="AUTO 또는 MANUAL")
 
 
-class OverpressureThresholdRequest(BaseModel):
-    threshold: int = Field(..., ge=100, le=4095, description="과압 보호 임계값 (기본값: 3500)")
+class SocketModeResponse(BaseModel):
+    mode: SocketMode
+    changed_at: str
 
 
-class SystemStatusSnapshot(BaseModel):
-    state: SystemState
-    pump_power: float
-    valve_open: bool
-    buzzer_active: bool
-    emergency_stop_locked: bool
-    estop_button_pressed: bool
-    auto_mode: bool
-    target_fsr: Optional[int]
-    overpressure_threshold: int
-    serial_connected: bool
-    serial_port: Optional[str]
+class SocketAdjustRequest(BaseModel):
+    action: AdjustAction
+    target_pressure: int = Field(..., ge=0, le=4095)
+
+
+class SocketAdjustResponse(BaseModel):
+    command_id: int
+    status: str
+    target_pressure: int
+
+
+class SocketLogItem(BaseModel):
+    log_id: int
+    trigger: str
+    action: str
+    before_pressure: int
+    after_pressure: int
+    created_at: str
+
+
+class SocketLogsResponse(BaseModel):
+    items: List[SocketLogItem]
+
+
+class AnomalyItem(BaseModel):
+    alert_id: int
+    category: str
+    severity: str
+    channel: int
+    resolved: bool
+    created_at: str
+
+
+class AnomaliesResponse(BaseModel):
+    items: List[AnomalyItem]
+
+
+class AnomalyAckRequest(BaseModel):
+    mute_buzzer: bool = True
+
+
+class AnomalyAckResponse(BaseModel):
+    alert_id: int
+    resolved: bool
+    buzzer_muted: bool
+
+
+class CalibrationRequest(BaseModel):
+    baseline_fsr: List[int]
+    note: Optional[str] = None
+
+
+class CalibrationResponse(BaseModel):
+    calibration_id: int
+    baseline_fsr: List[int]
+    applied_at: str
+
+
+class ThresholdsRequest(BaseModel):
+    max_safe_pressure: int = Field(..., ge=100, le=4095)
+    over_pressure_threshold: int = Field(..., ge=50, le=4095)
+    tolerance: int = Field(default=80, ge=5, le=1000)
+    sensitivity: SensitivityLevel = SensitivityLevel.MEDIUM
+
+
+class SystemHealthResponse(BaseModel):
+    uart_connected: bool
+    uart_port: Optional[str]
+    last_serial_rx: Optional[str]
+    actuator_status: str
+    battery_voltage: Optional[float]
     gpio_backend: str
-    sensor_data: SensorPayload
-    last_sensor_timestamp: Optional[float]
-    message: Optional[str] = None
+    state: SystemState
+    mode: SocketMode
+    emergency_stop_locked: bool
