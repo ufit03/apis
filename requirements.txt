@@ -1,0 +1,7 @@
+fastapi
+uvicorn[standard]
+pyserial
+pyserial-asyncio
+gpiozero
+lgpio; platform_system == "Linux"
+pydantic
