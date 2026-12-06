@@ -24,26 +24,19 @@ PREFERRED_UART_PORTS = (
 
 
 def _normalize_fsr(raw_fsr: Any) -> tuple[List[int], Dict[str, int]]:
-    """dict({"io33":...}) 또는 list([..]) 형태의 FSR 데이터를 4채널 리스트로 정규화."""
+    """dict({"io32":...}) 또는 list([..]) 형태의 FSR 데이터를 수신된 채널 순서대로 정규화."""
     if isinstance(raw_fsr, list):
-        vals = [int(v) for v in raw_fsr[:4]]
-        while len(vals) < 4:
-            vals.append(0)
+        vals = [int(v) for v in raw_fsr]
         return vals, {f"ch{i}": v for i, v in enumerate(vals)}
 
     if isinstance(raw_fsr, dict):
         int_map = {str(k): int(v) for k, v in raw_fsr.items()}
-        # io32, io33, io34, io35 순서 우선 매핑
         ordered_keys = ("io32", "io33", "io34", "io35")
-        if any(k in int_map for k in ordered_keys):
-            vals = [int_map.get(k, 0) for k in ordered_keys]
-        else:
-            vals = list(int_map.values())[:4]
-            while len(vals) < 4:
-                vals.append(0)
+        present = [k for k in ordered_keys if k in int_map]
+        vals = [int_map[k] for k in present] if present else list(int_map.values())
         return vals, int_map
 
-    return [0, 0, 0, 0], {}
+    return [0, 0, 0], {}
 
 
 def _normalize_imu(payload_dict: Dict[str, Any]) -> ImuData:

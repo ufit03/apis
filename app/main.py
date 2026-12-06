@@ -301,8 +301,8 @@ async def ack_anomaly(alert_id: int, req: AnomalyAckRequest) -> AnomalyAckRespon
 
 @app.post("/api/v1/calibration", response_model=CalibrationResponse, status_code=status.HTTP_201_CREATED)
 async def create_calibration(req: CalibrationRequest) -> CalibrationResponse:
-    if len(req.baseline_fsr) != 4:
-        raise HTTPException(status_code=400, detail={"code": "INVALID_CHANNEL_COUNT", "message": "4채널 FSR 데이터가 필요합니다."})
+    if len(req.baseline_fsr) not in (3, 4):
+        raise HTTPException(status_code=400, detail={"code": "INVALID_CHANNEL_COUNT", "message": "3채널 또는 4채널 FSR 데이터가 필요합니다."})
 
     saved = store.add_calibration(req.baseline_fsr, note=req.note)
     hardware.set_calibration_target(req.baseline_fsr)

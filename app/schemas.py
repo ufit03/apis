@@ -40,7 +40,7 @@ class SensorPayload(BaseModel):
     """ESP32 UART JSON 페이로드 (io32, mpu6050 등 추가 필드 유연 허용)."""
     model_config = ConfigDict(extra="allow")
 
-    fsr: List[int] = Field(default_factory=lambda: [0, 0, 0, 0])
+    fsr: List[int] = Field(default_factory=lambda: [0, 0, 0])
     raw_fsr: Dict[str, int] = Field(default_factory=dict)
     volt: Dict[str, float] = Field(default_factory=dict)
     imu: ImuData = Field(default_factory=ImuData)
