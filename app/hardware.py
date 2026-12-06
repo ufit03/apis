@@ -139,7 +139,7 @@ class PneumaticHardwareController:
                 self.valve.off()
                 self._state = SystemState.IDLE
             elif mode == SocketMode.AUTO and self._target_pressure is None:
-                self._target_pressure = self._last_avg_pressure or 2000
+                self._target_pressure = self._last_avg_pressure or 1500
             self._last_message = f"모드 전환: {mode.value}"
 
         self._emit(
@@ -229,7 +229,7 @@ class PneumaticHardwareController:
                     self.valve.off()
                     self._state = SystemState.IDLE
                 elif self._target_pressure is None:
-                    self._target_pressure = avg_pressure or 2000
+                    self._target_pressure = avg_pressure or 1500
                 events_to_emit.append(
                     (
                         "SYSTEM_STATUS",

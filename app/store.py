@@ -65,7 +65,7 @@ class UFitStore:
                 cur.execute(
                     """
                     INSERT INTO thresholds (id, max_safe_pressure, over_pressure_threshold, tolerance, sensitivity)
-                    VALUES (1, 3800, 3500, 80, 'MEDIUM')
+                    VALUES (1, 2700, 2450, 80, 'MEDIUM')
                     """
                 )
             self._conn.commit()
