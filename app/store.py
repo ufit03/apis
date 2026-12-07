@@ -1,9 +1,11 @@
 import json
 import os
-import sqlite3
 import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+
+import pymysql
+from pymysql.cursors import DictCursor
 
 
 def utc_now_iso() -> str:
@@ -11,63 +13,118 @@ def utc_now_iso() -> str:
 
 
 class UFitStore:
-    """소켓 조절 이력, 과압 이상 알림, 캘리브레이션, 임계치 설정을 SQLite에 영속 저장하는 저장소."""
+    """소켓 조절 이력, 과압 이상 알림, 캘리브레이션, 임계치 설정을 MySQL(pymysql)에 영속 저장하는 저장소."""
 
-    def __init__(self, db_path: str = "data/ufit.db") -> None:
-        self.db_path = db_path
-        db_dir = os.path.dirname(db_path)
-        if db_dir:
-            os.makedirs(db_dir, exist_ok=True)
+    def __init__(
+        self,
+        host: Optional[str] = None,
+        port: Optional[int] = None,
+        user: Optional[str] = None,
+        password: Optional[str] = None,
+        database: Optional[str] = None,
+    ) -> None:
+        self.host = host or os.getenv("MYSQL_HOST", "127.0.0.1")
+        self.port = port or int(os.getenv("MYSQL_PORT", "3306"))
+        self.user = user or os.getenv("MYSQL_USER", "root")
+        self.password = password if password is not None else os.getenv("MYSQL_PASSWORD", "")
+        self.database = database or os.getenv("MYSQL_DATABASE", "ufit")
+
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._ensure_database()
+        self._conn = self._connect(with_db=True)
         self._init_tables()
+
+    def _connect(self, with_db: bool = True) -> pymysql.connections.Connection:
+        kwargs: Dict[str, Any] = {
+            "host": self.host,
+            "port": self.port,
+            "user": self.user,
+            "password": self.password,
+            "charset": "utf8mb4",
+            "cursorclass": DictCursor,
+            "autocommit": False,
+        }
+        if with_db:
+            kwargs["database"] = self.database
+        return pymysql.connect(**kwargs)
+
+    def _ensure_database(self) -> None:
+        conn = self._connect(with_db=False)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"CREATE DATABASE IF NOT EXISTS `{self.database}` "
+                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _ensure_connected(self) -> None:
+        if self._conn is None or not self._conn.open:
+            self._conn = self._connect(with_db=True)
+        else:
+            self._conn.ping(reconnect=True)
 
     def _init_tables(self) -> None:
         with self._lock:
-            cur = self._conn.cursor()
-            cur.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS socket_logs (
-                    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    trigger TEXT NOT NULL,
-                    action TEXT NOT NULL,
-                    before_pressure INTEGER NOT NULL,
-                    after_pressure INTEGER NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS anomalies (
-                    alert_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    category TEXT NOT NULL,
-                    severity TEXT NOT NULL,
-                    channel INTEGER NOT NULL,
-                    message TEXT NOT NULL,
-                    resolved INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS calibrations (
-                    calibration_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    baseline_fsr TEXT NOT NULL,
-                    note TEXT,
-                    applied_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS thresholds (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    max_safe_pressure INTEGER NOT NULL,
-                    over_pressure_threshold INTEGER NOT NULL,
-                    tolerance INTEGER NOT NULL,
-                    sensitivity TEXT NOT NULL
-                );
-                """
-            )
-            cur.execute("SELECT COUNT(*) FROM thresholds WHERE id = 1")
-            if cur.fetchone()[0] == 0:
+            self._ensure_connected()
+            with self._conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO thresholds (id, max_safe_pressure, over_pressure_threshold, tolerance, sensitivity)
-                    VALUES (1, 2700, 2450, 80, 'MEDIUM')
+                    CREATE TABLE IF NOT EXISTS socket_logs (
+                        log_id INT AUTO_INCREMENT PRIMARY KEY,
+                        `trigger` VARCHAR(64) NOT NULL,
+                        action VARCHAR(64) NOT NULL,
+                        before_pressure INT NOT NULL,
+                        after_pressure INT NOT NULL,
+                        created_at VARCHAR(64) NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
                     """
                 )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS anomalies (
+                        alert_id INT AUTO_INCREMENT PRIMARY KEY,
+                        category VARCHAR(64) NOT NULL,
+                        severity VARCHAR(32) NOT NULL,
+                        channel INT NOT NULL,
+                        message TEXT NOT NULL,
+                        resolved TINYINT(1) NOT NULL DEFAULT 0,
+                        created_at VARCHAR(64) NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS calibrations (
+                        calibration_id INT AUTO_INCREMENT PRIMARY KEY,
+                        baseline_fsr TEXT NOT NULL,
+                        note TEXT NULL,
+                        applied_at VARCHAR(64) NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS thresholds (
+                        id INT PRIMARY KEY,
+                        max_safe_pressure INT NOT NULL,
+                        over_pressure_threshold INT NOT NULL,
+                        tolerance INT NOT NULL,
+                        sensitivity VARCHAR(32) NOT NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                    """
+                )
+                cur.execute("SELECT COUNT(*) AS cnt FROM thresholds WHERE id = 1")
+                row = cur.fetchone()
+                if not row or row["cnt"] == 0:
+                    cur.execute(
+                        """
+                        INSERT INTO thresholds (id, max_safe_pressure, over_pressure_threshold, tolerance, sensitivity)
+                        VALUES (1, 2700, 2450, 80, 'MEDIUM')
+                        """
+                    )
             self._conn.commit()
 
     def add_socket_log(
@@ -79,17 +136,19 @@ class UFitStore:
     ) -> Dict[str, Any]:
         created_at = utc_now_iso()
         with self._lock:
-            cur = self._conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO socket_logs (trigger, action, before_pressure, after_pressure, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (trigger, action, before_pressure, after_pressure, created_at),
-            )
+            self._ensure_connected()
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO socket_logs (`trigger`, action, before_pressure, after_pressure, created_at)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    (trigger, action, before_pressure, after_pressure, created_at),
+                )
+                log_id = cur.lastrowid
             self._conn.commit()
             return {
-                "log_id": cur.lastrowid,
+                "log_id": log_id,
                 "trigger": trigger,
                 "action": action,
                 "before_pressure": before_pressure,
@@ -103,18 +162,24 @@ class UFitStore:
         to_iso: Optional[str] = None,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
-        query = "SELECT log_id, trigger, action, before_pressure, after_pressure, created_at FROM socket_logs WHERE 1=1"
+        query = (
+            "SELECT log_id, `trigger`, action, before_pressure, after_pressure, created_at "
+            "FROM socket_logs WHERE 1=1"
+        )
         params: List[Any] = []
         if from_iso:
-            query += " AND created_at >= ?"
+            query += " AND created_at >= %s"
             params.append(from_iso)
         if to_iso:
-            query += " AND created_at <= ?"
+            query += " AND created_at <= %s"
             params.append(to_iso)
-        query += " ORDER BY log_id DESC LIMIT ?"
-        params.append(limit)
+        query += " ORDER BY log_id DESC LIMIT %s"
+        params.append(int(limit))
         with self._lock:
-            rows = self._conn.execute(query, params).fetchall()
+            self._ensure_connected()
+            with self._conn.cursor() as cur:
+                cur.execute(query, params)
+                rows = cur.fetchall()
             return [dict(r) for r in rows]
 
     def add_anomaly(
@@ -126,17 +191,19 @@ class UFitStore:
     ) -> Dict[str, Any]:
         created_at = utc_now_iso()
         with self._lock:
-            cur = self._conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO anomalies (category, severity, channel, message, resolved, created_at)
-                VALUES (?, ?, ?, ?, 0, ?)
-                """,
-                (category, severity, channel, message, created_at),
-            )
+            self._ensure_connected()
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO anomalies (category, severity, channel, message, resolved, created_at)
+                    VALUES (%s, %s, %s, %s, 0, %s)
+                    """,
+                    (category, severity, channel, message, created_at),
+                )
+                alert_id = cur.lastrowid
             self._conn.commit()
             return {
-                "alert_id": cur.lastrowid,
+                "alert_id": alert_id,
                 "category": category,
                 "severity": severity,
                 "channel": channel,
@@ -156,10 +223,13 @@ class UFitStore:
             query += " AND resolved = 0"
         elif status == "RESOLVED":
             query += " AND resolved = 1"
-        query += " ORDER BY alert_id DESC LIMIT ?"
-        params.append(limit)
+        query += " ORDER BY alert_id DESC LIMIT %s"
+        params.append(int(limit))
         with self._lock:
-            rows = self._conn.execute(query, params).fetchall()
+            self._ensure_connected()
+            with self._conn.cursor() as cur:
+                cur.execute(query, params)
+                rows = cur.fetchall()
             return [
                 {
                     "alert_id": r["alert_id"],
@@ -174,37 +244,45 @@ class UFitStore:
 
     def ack_anomaly(self, alert_id: int) -> Optional[Dict[str, Any]]:
         with self._lock:
-            cur = self._conn.cursor()
-            row = cur.execute("SELECT alert_id FROM anomalies WHERE alert_id = ?", (alert_id,)).fetchone()
-            if not row:
-                return None
-            cur.execute("UPDATE anomalies SET resolved = 1 WHERE alert_id = ?", (alert_id,))
+            self._ensure_connected()
+            with self._conn.cursor() as cur:
+                cur.execute("SELECT alert_id FROM anomalies WHERE alert_id = %s", (alert_id,))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                cur.execute("UPDATE anomalies SET resolved = 1 WHERE alert_id = %s", (alert_id,))
             self._conn.commit()
             return {"alert_id": alert_id, "resolved": True}
 
     def add_calibration(self, baseline_fsr: List[int], note: Optional[str] = None) -> Dict[str, Any]:
         applied_at = utc_now_iso()
         with self._lock:
-            cur = self._conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO calibrations (baseline_fsr, note, applied_at)
-                VALUES (?, ?, ?)
-                """,
-                (json.dumps(baseline_fsr), note, applied_at),
-            )
+            self._ensure_connected()
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO calibrations (baseline_fsr, note, applied_at)
+                    VALUES (%s, %s, %s)
+                    """,
+                    (json.dumps(baseline_fsr), note, applied_at),
+                )
+                calibration_id = cur.lastrowid
             self._conn.commit()
             return {
-                "calibration_id": cur.lastrowid,
+                "calibration_id": calibration_id,
                 "baseline_fsr": baseline_fsr,
                 "applied_at": applied_at,
             }
 
     def get_latest_calibration(self) -> Optional[Dict[str, Any]]:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT calibration_id, baseline_fsr, note, applied_at FROM calibrations ORDER BY calibration_id DESC LIMIT 1"
-            ).fetchone()
+            self._ensure_connected()
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    "SELECT calibration_id, baseline_fsr, note, applied_at "
+                    "FROM calibrations ORDER BY calibration_id DESC LIMIT 1"
+                )
+                row = cur.fetchone()
             if not row:
                 return None
             return {
@@ -216,9 +294,13 @@ class UFitStore:
 
     def get_thresholds(self) -> Dict[str, Any]:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT max_safe_pressure, over_pressure_threshold, tolerance, sensitivity FROM thresholds WHERE id = 1"
-            ).fetchone()
+            self._ensure_connected()
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    "SELECT max_safe_pressure, over_pressure_threshold, tolerance, sensitivity "
+                    "FROM thresholds WHERE id = 1"
+                )
+                row = cur.fetchone()
             return dict(row)
 
     def update_thresholds(
@@ -229,17 +311,20 @@ class UFitStore:
         sensitivity: str,
     ) -> Dict[str, Any]:
         with self._lock:
-            self._conn.execute(
-                """
-                UPDATE thresholds
-                SET max_safe_pressure = ?, over_pressure_threshold = ?, tolerance = ?, sensitivity = ?
-                WHERE id = 1
-                """,
-                (max_safe_pressure, over_pressure_threshold, tolerance, sensitivity),
-            )
+            self._ensure_connected()
+            with self._conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE thresholds
+                    SET max_safe_pressure = %s, over_pressure_threshold = %s, tolerance = %s, sensitivity = %s
+                    WHERE id = 1
+                    """,
+                    (max_safe_pressure, over_pressure_threshold, tolerance, sensitivity),
+                )
             self._conn.commit()
             return self.get_thresholds()
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if self._conn and self._conn.open:
+                self._conn.close()
