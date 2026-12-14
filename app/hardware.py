@@ -91,10 +91,8 @@ class PneumaticHardwareController:
             vals = latest_cal["baseline_fsr"]
             self._target_pressure = int(sum(vals) / len(vals))
 
-        # 하드웨어 비상정지 인터럽트 등록 (최우선 순위)
+        # 하드웨어 비상정지/리셋 버튼 인터럽트 등록 (최우선 순위)
         self.estop_button.when_pressed = self._handle_hardware_estop
-        if self.estop_button.is_pressed:
-            self.trigger_emergency_stop("부팅 시 비상정지 버튼(GPIO 22) 눌림 감지")
 
     # --- 저수준 안전 PWM 출력 헬퍼 (반드시 self._lock 내부에서 호출) ---
 
@@ -184,7 +182,12 @@ class PneumaticHardwareController:
     # --- 비상정지 및 인터락 ---
 
     def _handle_hardware_estop(self) -> None:
-        self.trigger_emergency_stop("하드웨어 비상정지 버튼(GPIO 22) 작동")
+        with self._lock:
+            locked = self._emergency_locked
+        if locked:
+            self.reset_emergency_stop()
+        else:
+            self.trigger_emergency_stop("하드웨어 비상정지 버튼(GPIO 22) 작동")
 
     def trigger_emergency_stop(self, reason: str = "비상정지 작동") -> None:
         """즉시 펌프(GPIO 17) 0.0 차단, 밸브(GPIO 27) 0.42 개방(배기), 부저(GPIO 23) 경고음 및 EMERGENCY_STOP 잠금."""
@@ -204,12 +207,8 @@ class PneumaticHardwareController:
         self._emit("SYSTEM_STATUS", status_payload)
 
     def reset_emergency_stop(self) -> tuple[bool, str]:
-        """명시적 리셋 API 호출 시 비상정지 인터락 해제 및 액추에이터 안전 초기화."""
+        """명시적 리셋 API 또는 GPIO 22 버튼 호출 시 비상정지 인터락 해제 및 액추에이터 안전 초기화."""
         with self._lock:
-            if self.estop_button.is_pressed:
-                self._last_message = "하드웨어 비상정지 버튼(GPIO 22)이 아직 눌려 있어 리셋할 수 없습니다."
-                return False, self._last_message
-
             self.buzzer.off()
             self._set_valve_open_locked(False)
             self._set_pump_duty_locked(0.0)
