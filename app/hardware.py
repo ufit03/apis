@@ -22,6 +22,7 @@ VALVE_OPEN_DUTY = 0.0         # 솔레노이드 전원 차단 시 열림(배기)
 VALVE_CLOSED_DUTY = 1.0       # 솔레노이드 전원 공급 시 막힘(밀폐)
 KICKSTART_DUTY = 0.75         # 펌프 정지(0.0) -> 초기 기동 관성 극복용 킥스타트 듀티
 KICKSTART_DURATION_SEC = 0.1  # 킥스타트 유지 시간 (0.1초)
+OVER_PRESSURE_DEBOUNCE_COUNT = 5  # 단일 ADC 노이즈 스파이크 방지용 연속 초과 횟수 (50ms * 5 = 250ms)
 
 # AUTO 모드 감도별 최소 출력 비율 (0.0~1.0 정규화, 실제 듀티는 MAX_SAFE_DUTY로 스케일링)
 SENSITIVITY_MIN_POWER = {
@@ -74,6 +75,7 @@ class PneumaticHardwareController:
         self._command_seq: int = 0
         self._last_avg_pressure: int = 0
         self._last_overpressure_alert_ts: float = 0.0
+        self._overpressure_streak: int = 0
         self._prev_tact_switch: bool = False
         self._last_message: Optional[str] = None
 
@@ -201,6 +203,7 @@ class PneumaticHardwareController:
             self._set_pump_duty_locked(0.0)
             self._emergency_locked = False
             self._auto_relief_active = False
+            self._overpressure_streak = 0
             self._manual_command = None
             self._state = SystemState.IDLE
             self._last_message = "비상정지 해제 및 시스템 초기화 완료"
@@ -428,8 +431,13 @@ class PneumaticHardwareController:
             tolerance = thresholds["tolerance"]
             sensitivity = thresholds["sensitivity"]
 
-            # 1. 과압 자동 보호 (Auto-Relief) — 최우선 안전 로직
+            # 1. 과압 자동 보호 (Auto-Relief) — 연속 OVER_PRESSURE_DEBOUNCE_COUNT회 초과 시에만 작동 (노이즈 스파이크 무시)
             if max_fsr > over_thresh:
+                self._overpressure_streak += 1
+            else:
+                self._overpressure_streak = 0
+
+            if self._overpressure_streak >= OVER_PRESSURE_DEBOUNCE_COUNT:
                 was_active = (
                     not self._auto_relief_active
                     or self.pump.value > 0.0
@@ -483,6 +491,7 @@ class PneumaticHardwareController:
                     safe_clear_level = max(0, over_thresh - tolerance)
                     if max_fsr <= safe_clear_level:
                         self._auto_relief_active = False
+                        self.buzzer.off()
                         self._set_pump_duty_locked(0.0)
                         self._set_valve_open_locked(False)
                         self._state = SystemState.IDLE
