@@ -506,7 +506,9 @@ async def websocket_stream(websocket: WebSocket) -> None:
                 if action == "emergency_stop":
                     hardware.trigger_emergency_stop("WebSocket 비상정지 명령 수신")
                 elif action == "reset":
-                    hardware.reset_emergency_stop()
+                    ok, msg = hardware.reset_emergency_stop()
+                    if not ok:
+                        raise ValueError(msg)
                 elif action == "pump":
                     raw_power = cmd.get("power")
                     if isinstance(raw_power, bool) or not isinstance(raw_power, (int, float)):
