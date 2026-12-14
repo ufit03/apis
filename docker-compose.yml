@@ -8,7 +8,7 @@ services:
       MYSQL_DATABASE: ${MYSQL_DATABASE:-ufit}
       TZ: Asia/Seoul
     ports:
-      - "3306:3306"
+      - "127.0.0.1:${MYSQL_HOST_PORT:-3307}:3306"
     volumes:
       - ufit_mysql_data:/var/lib/mysql
     healthcheck:
