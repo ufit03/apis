@@ -13,13 +13,12 @@ from app.store import utc_now_iso
 
 logger = logging.getLogger(__name__)
 
-# Raspberry Pi 4B 하드웨어 UART 우선, USB 시리얼은 폴백으로 자동 탐색
+# ESP32 USB 직결 포트(/dev/ttyUSB0, /dev/ttyACM0 등) 전용 탐색 — RPi 블루투스 UART(/dev/ttyAMA0 등) 오탐지 방지
 PREFERRED_UART_PORTS = (
-    "/dev/serial0",
-    "/dev/ttyAMA0",
-    "/dev/ttyS0",
     "/dev/ttyUSB0",
     "/dev/ttyACM0",
+    "/dev/ttyUSB1",
+    "/dev/ttyACM1",
 )
 
 
@@ -33,10 +32,12 @@ def _normalize_fsr(raw_fsr: Any) -> tuple[List[int], Dict[str, int]]:
         int_map = {str(k): int(v) for k, v in raw_fsr.items()}
         ordered_keys = ("io32", "io33", "io34", "io35")
         present = [k for k in ordered_keys if k in int_map]
-        vals = [int_map[k] for k in present] if present else list(int_map.values())
+        extra = [k for k in int_map if k not in ordered_keys]
+        ordered = present + extra
+        vals = [int_map[k] for k in ordered]
         return vals, int_map
 
-    return [0, 0, 0], {}
+    return [], {}
 
 
 def _normalize_imu(payload_dict: Dict[str, Any]) -> ImuData:
@@ -71,14 +72,18 @@ class AsyncUARTReader:
         self._task: Optional[asyncio.Task] = None
 
     def _discover_port(self) -> Optional[str]:
-        """하드웨어 UART(/dev/serial0 등) 및 시스템 시리얼 포트를 자동 탐색."""
+        """ESP32 USB 시리얼 포트(/dev/ttyUSB*, /dev/ttyACM* 등)를 자동 탐색."""
+        override_port = os.getenv("ESP32_SERIAL_PORT")
+        if override_port and os.path.exists(override_port):
+            return override_port
+
         for candidate in PREFERRED_UART_PORTS:
             if os.path.exists(candidate):
                 return candidate
 
         for port in serial.tools.list_ports.comports():
             dev = port.device
-            if any(token in dev for token in ("serial", "ttyAMA", "ttyS", "ttyUSB", "ttyACM", "usbserial", "usbmodem")):
+            if any(token in dev for token in ("ttyUSB", "ttyACM", "usbserial", "usbmodem")):
                 return dev
         return None
 
@@ -185,10 +190,19 @@ class AsyncUARTReader:
             if not isinstance(payload_dict, dict):
                 return
 
+            if "fsr" not in payload_dict:
+                logger.debug("FSR 필드가 없는 비-센서 JSON 무시: %s", line)
+                return
+
             fsr_list, raw_fsr_map = _normalize_fsr(payload_dict.get("fsr"))
+            if not fsr_list:
+                logger.debug("빈 FSR 페이로드 무시: %s", line)
+                return
             imu_data = _normalize_imu(payload_dict)
             volt = payload_dict.get("volt") if isinstance(payload_dict.get("volt"), dict) else {}
 
+            known_keys = {"fsr", "volt", "imu", "mpu6050", "battery_voltage", "tact_switch"}
+            extra_fields = {k: v for k, v in payload_dict.items() if k not in known_keys}
             payload = SensorPayload(
                 fsr=fsr_list,
                 raw_fsr=raw_fsr_map,
@@ -196,6 +210,7 @@ class AsyncUARTReader:
                 imu=imu_data,
                 battery_voltage=payload_dict.get("battery_voltage"),
                 tact_switch=payload_dict.get("tact_switch"),
+                **extra_fields,
             )
             self.latest_data = payload
             self.last_rx_timestamp = time.time()

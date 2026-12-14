@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import threading
 from datetime import datetime, timezone
@@ -7,13 +8,17 @@ from typing import Any, Dict, List, Optional
 import pymysql
 from pymysql.cursors import DictCursor
 
+logger = logging.getLogger(__name__)
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 class UFitStore:
-    """소켓 조절 이력, 과압 이상 알림, 캘리브레이션, 임계치 설정을 MySQL(pymysql)에 영속 저장하는 저장소."""
+    """소켓 조절 이력, 과압 이상 알림, 캘리브레이션, 임계치 설정을 MySQL(pymysql)에 영속 저장하는 저장소.
+    MySQL 연결 불가 시 서버 크래시 없이 인메모리 폴백으로 동작합니다.
+    """
 
     def __init__(
         self,
@@ -30,9 +35,27 @@ class UFitStore:
         self.database = database or os.getenv("MYSQL_DATABASE", "ufit")
 
         self._lock = threading.RLock()
-        self._ensure_database()
-        self._conn = self._connect(with_db=True)
-        self._init_tables()
+        self._conn: Optional[pymysql.connections.Connection] = None
+        self._memory_mode = False
+        self._mem_logs: List[Dict[str, Any]] = []
+        self._mem_anomalies: List[Dict[str, Any]] = []
+        self._mem_calibrations: List[Dict[str, Any]] = []
+        self._mem_thresholds: Dict[str, Any] = {
+            "max_safe_pressure": 3800,
+            "over_pressure_threshold": 3500,
+            "tolerance": 80,
+            "sensitivity": "MEDIUM",
+        }
+
+        try:
+            self._ensure_database()
+            self._conn = self._connect(with_db=True)
+            self._init_tables()
+            logger.info("MySQL(pymysql) 저장소 초기화 완료 (%s:%s/%s)", self.host, self.port, self.database)
+        except Exception as exc:
+            self._memory_mode = True
+            self._conn = None
+            logger.warning("MySQL 연결 실패(%s) -> 인메모리 폴백 모드로 동작합니다.", exc)
 
     def _connect(self, with_db: bool = True) -> pymysql.connections.Connection:
         kwargs: Dict[str, Any] = {
@@ -122,7 +145,7 @@ class UFitStore:
                     cur.execute(
                         """
                         INSERT INTO thresholds (id, max_safe_pressure, over_pressure_threshold, tolerance, sensitivity)
-                        VALUES (1, 2700, 2450, 80, 'MEDIUM')
+                        VALUES (1, 3800, 3500, 80, 'MEDIUM')
                         """
                     )
             self._conn.commit()
@@ -136,6 +159,17 @@ class UFitStore:
     ) -> Dict[str, Any]:
         created_at = utc_now_iso()
         with self._lock:
+            if self._memory_mode:
+                item = {
+                    "log_id": len(self._mem_logs) + 1,
+                    "trigger": trigger,
+                    "action": action,
+                    "before_pressure": before_pressure,
+                    "after_pressure": after_pressure,
+                    "created_at": created_at,
+                }
+                self._mem_logs.append(item)
+                return item
             self._ensure_connected()
             with self._conn.cursor() as cur:
                 cur.execute(
@@ -176,6 +210,13 @@ class UFitStore:
         query += " ORDER BY log_id DESC LIMIT %s"
         params.append(int(limit))
         with self._lock:
+            if self._memory_mode:
+                rows = list(reversed(self._mem_logs))
+                if from_iso:
+                    rows = [r for r in rows if r["created_at"] >= from_iso]
+                if to_iso:
+                    rows = [r for r in rows if r["created_at"] <= to_iso]
+                return rows[: int(limit)]
             self._ensure_connected()
             with self._conn.cursor() as cur:
                 cur.execute(query, params)
@@ -191,6 +232,18 @@ class UFitStore:
     ) -> Dict[str, Any]:
         created_at = utc_now_iso()
         with self._lock:
+            if self._memory_mode:
+                item = {
+                    "alert_id": len(self._mem_anomalies) + 1,
+                    "category": category,
+                    "severity": severity,
+                    "channel": channel,
+                    "message": message,
+                    "resolved": False,
+                    "created_at": created_at,
+                }
+                self._mem_anomalies.append(item)
+                return item
             self._ensure_connected()
             with self._conn.cursor() as cur:
                 cur.execute(
@@ -226,6 +279,13 @@ class UFitStore:
         query += " ORDER BY alert_id DESC LIMIT %s"
         params.append(int(limit))
         with self._lock:
+            if self._memory_mode:
+                rows = list(reversed(self._mem_anomalies))
+                if status == "UNRESOLVED":
+                    rows = [r for r in rows if not r["resolved"]]
+                elif status == "RESOLVED":
+                    rows = [r for r in rows if r["resolved"]]
+                return rows[: int(limit)]
             self._ensure_connected()
             with self._conn.cursor() as cur:
                 cur.execute(query, params)
@@ -244,6 +304,12 @@ class UFitStore:
 
     def ack_anomaly(self, alert_id: int) -> Optional[Dict[str, Any]]:
         with self._lock:
+            if self._memory_mode:
+                for r in self._mem_anomalies:
+                    if r["alert_id"] == alert_id:
+                        r["resolved"] = True
+                        return {"alert_id": alert_id, "resolved": True}
+                return None
             self._ensure_connected()
             with self._conn.cursor() as cur:
                 cur.execute("SELECT alert_id FROM anomalies WHERE alert_id = %s", (alert_id,))
@@ -257,6 +323,19 @@ class UFitStore:
     def add_calibration(self, baseline_fsr: List[int], note: Optional[str] = None) -> Dict[str, Any]:
         applied_at = utc_now_iso()
         with self._lock:
+            if self._memory_mode:
+                item = {
+                    "calibration_id": len(self._mem_calibrations) + 1,
+                    "baseline_fsr": baseline_fsr,
+                    "note": note,
+                    "applied_at": applied_at,
+                }
+                self._mem_calibrations.append(item)
+                return {
+                    "calibration_id": item["calibration_id"],
+                    "baseline_fsr": baseline_fsr,
+                    "applied_at": applied_at,
+                }
             self._ensure_connected()
             with self._conn.cursor() as cur:
                 cur.execute(
@@ -276,6 +355,8 @@ class UFitStore:
 
     def get_latest_calibration(self) -> Optional[Dict[str, Any]]:
         with self._lock:
+            if self._memory_mode:
+                return dict(self._mem_calibrations[-1]) if self._mem_calibrations else None
             self._ensure_connected()
             with self._conn.cursor() as cur:
                 cur.execute(
@@ -294,6 +375,8 @@ class UFitStore:
 
     def get_thresholds(self) -> Dict[str, Any]:
         with self._lock:
+            if self._memory_mode:
+                return dict(self._mem_thresholds)
             self._ensure_connected()
             with self._conn.cursor() as cur:
                 cur.execute(
@@ -301,7 +384,7 @@ class UFitStore:
                     "FROM thresholds WHERE id = 1"
                 )
                 row = cur.fetchone()
-            return dict(row)
+            return dict(row) if row else dict(self._mem_thresholds)
 
     def update_thresholds(
         self,
@@ -311,6 +394,16 @@ class UFitStore:
         sensitivity: str,
     ) -> Dict[str, Any]:
         with self._lock:
+            if self._memory_mode:
+                self._mem_thresholds.update(
+                    {
+                        "max_safe_pressure": max_safe_pressure,
+                        "over_pressure_threshold": over_pressure_threshold,
+                        "tolerance": tolerance,
+                        "sensitivity": sensitivity,
+                    }
+                )
+                return dict(self._mem_thresholds)
             self._ensure_connected()
             with self._conn.cursor() as cur:
                 cur.execute(

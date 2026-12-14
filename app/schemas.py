@@ -130,6 +130,22 @@ class ThresholdsRequest(BaseModel):
     sensitivity: SensitivityLevel = SensitivityLevel.MEDIUM
 
 
+class PumpControlRequest(BaseModel):
+    power: float = Field(..., ge=0.0, le=1.0, description="0.0 ~ 1.0 (내부적으로 0.42로 스케일링)")
+
+
+class ValveControlRequest(BaseModel):
+    open: bool = Field(..., description="true 시 0.42 듀티 개방, false 시 0.0 폐쇄")
+
+
+class AutoControlRequest(BaseModel):
+    target_fsr: int = Field(..., ge=0, le=4095, description="목표 FSR 압력값")
+
+
+class OverPressureThresholdRequest(BaseModel):
+    over_pressure_threshold: int = Field(..., ge=100, le=4095, description="과압 보호 임계값")
+
+
 class SystemHealthResponse(BaseModel):
     uart_connected: bool
     uart_port: Optional[str]

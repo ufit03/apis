@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -13,9 +14,12 @@ from app.schemas import (
     AnomaliesResponse,
     AnomalyAckRequest,
     AnomalyAckResponse,
+    AutoControlRequest,
     CalibrationRequest,
     CalibrationResponse,
     LatestSensorResponse,
+    OverPressureThresholdRequest,
+    PumpControlRequest,
     SensorPayload,
     SocketAdjustRequest,
     SocketAdjustResponse,
@@ -25,6 +29,7 @@ from app.schemas import (
     SocketModeResponse,
     SystemHealthResponse,
     ThresholdsRequest,
+    ValveControlRequest,
 )
 from app.serial_reader import AsyncUARTReader
 from app.store import UFitStore, utc_now_iso
@@ -81,7 +86,7 @@ def _enqueue_ws_event(event_type: str, payload: Dict[str, Any]) -> None:
 
 
 async def _ws_telemetry_loop() -> None:
-    """WS-01: 0.2초(5Hz) 주기로 TELEMETRY 이벤트 스트리밍."""
+    """WS-01: 0.2초(5Hz) 주기로 실시간 센서 및 펌프/밸브 PWM 듀티·상태를 TELEMETRY 이벤트로 브로드캐스트."""
     while True:
         try:
             if ws_manager.active_connections and uart_reader.latest_data is not None:
@@ -92,9 +97,18 @@ async def _ws_telemetry_loop() -> None:
                     "TELEMETRY",
                     {
                         "fsr": sensor.fsr,
+                        "raw_fsr": sensor.raw_fsr,
+                        "volt": sensor.volt,
                         "imu": sensor.imu.model_dump(mode="json"),
                         "current_pressure": avg_p,
                         "mode": hw_status["mode"].value,
+                        "state": hw_status["state"].value,
+                        "pump_duty": hw_status["pump_duty"],
+                        "pump_target_duty": hw_status["pump_target_duty"],
+                        "valve_duty": hw_status["valve_duty"],
+                        "buzzer_active": hw_status["buzzer_active"],
+                        "emergency_stop_locked": hw_status["emergency_stop_locked"],
+                        "esp32_connected": uart_reader.connected,
                     },
                 )
             await asyncio.sleep(0.2)
@@ -124,7 +138,12 @@ async def lifespan(app: FastAPI):
     main_loop = asyncio.get_running_loop()
     event_queue = asyncio.Queue()
     store = UFitStore()
-    hardware = PneumaticHardwareController(store=store, on_event=_enqueue_ws_event)
+    uart_reader_ref: list[Optional[AsyncUARTReader]] = [None]
+    hardware = PneumaticHardwareController(
+        store=store,
+        on_event=_enqueue_ws_event,
+        is_esp32_connected=lambda: bool(uart_reader_ref[0] and uart_reader_ref[0].connected),
+    )
 
     def on_sensor_data(payload: SensorPayload) -> None:
         hardware.process_sensor_readings(payload.fsr, tact_switch=payload.tact_switch)
@@ -136,6 +155,12 @@ async def lifespan(app: FastAPI):
             {
                 "esp32_connected": connected,
                 "mode": hw_status["mode"].value,
+                "state": hw_status["state"].value,
+                "pump_duty": hw_status["pump_duty"],
+                "pump_target_duty": hw_status["pump_target_duty"],
+                "valve_duty": hw_status["valve_duty"],
+                "buzzer_active": hw_status["buzzer_active"],
+                "emergency_stop_locked": hw_status["emergency_stop_locked"],
                 "reason": "UART_CONNECTED" if connected else "UART_DISCONNECTED",
             },
         )
@@ -145,6 +170,7 @@ async def lifespan(app: FastAPI):
         on_sensor_data=on_sensor_data,
         on_connection_change=on_connection_change,
     )
+    uart_reader_ref[0] = uart_reader
     await uart_reader.start()
 
     telemetry_task = asyncio.create_task(_ws_telemetry_loop(), name="ws-telemetry-loop")
@@ -177,7 +203,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -187,11 +213,88 @@ def _parse_iso(dt_str: str) -> datetime:
     return datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
 
 
-# --- 기본 헬스 & 비상정지 안전 API ---
+# --- 기본 헬스, 직접 공압 제어 & 비상정지 안전 API ---
 
 @app.get("/health")
 async def health_check() -> dict:
     return {"status": "ok"}
+
+
+@app.get("/api/status")
+async def get_status() -> dict:
+    hw_status = hardware.get_status_dict()
+    return {
+        "uart_connected": uart_reader.connected,
+        "uart_port": uart_reader.port_name,
+        "last_serial_rx": uart_reader.last_rx_iso,
+        "sensor": uart_reader.latest_data.model_dump(mode="json") if uart_reader.latest_data else None,
+        "thresholds": store.get_thresholds(),
+        "hardware": hw_status,
+    }
+
+
+@app.post("/api/control/pump")
+async def control_pump(req: PumpControlRequest) -> dict:
+    try:
+        hw_status = hardware.set_pump_power(req.power)
+    except PermissionError as exc:
+        raise HTTPException(status_code=423, detail={"code": "EMERGENCY_STOP", "message": str(exc)})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": "INVALID_POWER", "message": str(exc)})
+    return {
+        "ok": True,
+        "pump_power": req.power,
+        "pump_duty": hw_status["pump_duty"],
+        "pump_target_duty": hw_status["pump_target_duty"],
+        "status": hw_status,
+    }
+
+
+@app.post("/api/control/valve")
+async def control_valve(req: ValveControlRequest) -> dict:
+    try:
+        hw_status = hardware.set_valve(req.open)
+    except PermissionError as exc:
+        raise HTTPException(status_code=423, detail={"code": "EMERGENCY_STOP", "message": str(exc)})
+    return {
+        "ok": True,
+        "valve_open": hw_status["valve_open"],
+        "valve_duty": hw_status["valve_duty"],
+        "status": hw_status,
+    }
+
+
+@app.post("/api/control/auto")
+async def control_auto(req: AutoControlRequest) -> dict:
+    try:
+        hw_status = hardware.set_auto_target(req.target_fsr)
+    except PermissionError as exc:
+        raise HTTPException(status_code=423, detail={"code": "EMERGENCY_STOP", "message": str(exc)})
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "PRESSURE_LIMIT_EXCEEDED", "message": "목표 FSR 값이 최대 안전 압력을 초과했습니다."},
+        )
+    await uart_reader.send_command({"cmd": "SET_MODE", "mode": SocketMode.AUTO.value})
+    return {
+        "ok": True,
+        "mode": hw_status["mode"].value,
+        "target_fsr": req.target_fsr,
+        "status": hw_status,
+    }
+
+
+@app.put("/api/control/threshold")
+async def update_overpressure_threshold(req: OverPressureThresholdRequest) -> dict:
+    current = store.get_thresholds()
+    max_safe = max(current["max_safe_pressure"], req.over_pressure_threshold)
+    updated = store.update_thresholds(
+        max_safe_pressure=max_safe,
+        over_pressure_threshold=req.over_pressure_threshold,
+        tolerance=current["tolerance"],
+        sensitivity=current["sensitivity"],
+    )
+    return {"ok": True, "thresholds": updated}
 
 
 @app.post("/api/emergency-stop")
@@ -371,12 +474,74 @@ async def websocket_stream(websocket: WebSocket) -> None:
                 "payload": {
                     "esp32_connected": uart_reader.connected,
                     "mode": hw_status["mode"].value,
+                    "state": hw_status["state"].value,
+                    "pump_duty": hw_status["pump_duty"],
+                    "pump_target_duty": hw_status["pump_target_duty"],
+                    "valve_duty": hw_status["valve_duty"],
+                    "buzzer_active": hw_status["buzzer_active"],
+                    "emergency_stop_locked": hw_status["emergency_stop_locked"],
                     "reason": "WS_CONNECTED",
                 },
             }
         )
         while True:
-            await websocket.receive_text()
+            raw_msg = await websocket.receive_text()
+            try:
+                cmd = json.loads(raw_msg)
+            except json.JSONDecodeError:
+                await websocket.send_json(
+                    {
+                        "type": "COMMAND_ERROR",
+                        "timestamp": utc_now_iso(),
+                        "payload": {"message": "유효한 JSON 형식이 아닙니다."},
+                    }
+                )
+                continue
+
+            if not isinstance(cmd, dict):
+                continue
+
+            action = cmd.get("action")
+            try:
+                if action == "emergency_stop":
+                    hardware.trigger_emergency_stop("WebSocket 비상정지 명령 수신")
+                elif action == "reset":
+                    hardware.reset_emergency_stop()
+                elif action == "pump":
+                    raw_power = cmd.get("power")
+                    if isinstance(raw_power, bool) or not isinstance(raw_power, (int, float)):
+                        raise ValueError("power는 0.0 ~ 1.0 범위의 숫자여야 합니다.")
+                    hardware.set_pump_power(float(raw_power))
+                elif action == "valve":
+                    raw_open = cmd.get("open")
+                    if not isinstance(raw_open, bool):
+                        raise ValueError("open은 boolean(true/false) 값이어야 합니다.")
+                    hardware.set_valve(raw_open)
+                elif action == "auto":
+                    raw_target = cmd.get("target_fsr")
+                    if isinstance(raw_target, bool) or not isinstance(raw_target, int):
+                        raise ValueError("target_fsr는 정수여야 합니다.")
+                    hardware.set_auto_target(raw_target)
+                elif action == "ping":
+                    await websocket.send_json(
+                        {"type": "PONG", "timestamp": utc_now_iso(), "payload": {}}
+                    )
+                else:
+                    await websocket.send_json(
+                        {
+                            "type": "COMMAND_ERROR",
+                            "timestamp": utc_now_iso(),
+                            "payload": {"action": action, "message": f"지원하지 않는 명령입니다: {action}"},
+                        }
+                    )
+            except (PermissionError, ValueError, KeyError, TypeError) as exc:
+                await websocket.send_json(
+                    {
+                        "type": "COMMAND_ERROR",
+                        "timestamp": utc_now_iso(),
+                        "payload": {"action": action, "message": str(exc)},
+                    }
+                )
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
     except Exception:
