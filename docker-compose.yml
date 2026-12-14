@@ -1,0 +1,50 @@
+services:
+  db:
+    image: mysql:8.0
+    container_name: ufit-db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-ufitpass}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-ufit}
+      TZ: Asia/Seoul
+    ports:
+      - "3306:3306"
+    volumes:
+      - ufit_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_PASSWORD:-ufitpass}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  be:
+    build: .
+    container_name: ufit-be
+    restart: unless-stopped
+    privileged: true
+    volumes:
+      - /dev:/dev
+    ports:
+      - "8000:8000"
+    environment:
+      MYSQL_HOST: db
+      MYSQL_PORT: 3306
+      MYSQL_USER: ${MYSQL_USER:-root}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-ufitpass}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-ufit}
+      TZ: Asia/Seoul
+    depends_on:
+      db:
+        condition: service_healthy
+
+  fe:
+    build: ${FE_CONTEXT:-../FE}
+    container_name: ufit-fe
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    depends_on:
+      - be
+
+volumes:
+  ufit_mysql_data:
