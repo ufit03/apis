@@ -32,6 +32,8 @@ services:
       MYSQL_USER: ${MYSQL_USER:-root}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-ufitpass}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-ufit}
+      MYSQL_CONNECT_RETRIES: ${MYSQL_CONNECT_RETRIES:-10}
+      MYSQL_CONNECT_RETRY_DELAY: ${MYSQL_CONNECT_RETRY_DELAY:-1.5}
       TZ: Asia/Seoul
     depends_on:
       db:

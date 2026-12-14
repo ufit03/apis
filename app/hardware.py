@@ -11,21 +11,22 @@ from app.store import UFitStore
 logger = logging.getLogger(__name__)
 
 # 핀맵 정의 (BCM 번호 기준)
-PIN_PUMP_PWM = 17      # 물리 핀 11: 에어 펌프 (PWMOutputDevice, 1000Hz)
-PIN_VALVE_PWM = 27     # 물리 핀 13: 솔레노이드 밸브 NC (PWMOutputDevice, 1000Hz)
+PIN_PUMP_PWM = 17      # 물리 핀 11: 에어 펌프 (PWMOutputDevice, 200Hz)
+PIN_VALVE_PWM = 27     # 물리 핀 13: 솔레노이드 밸브 NC (PWMOutputDevice, 200Hz)
 PIN_ESTOP_BTN = 22     # 물리 핀 15: 비상정지 버튼 (내부 풀업, GND 연결 시 눌림)
 PIN_BUZZER = 23        # 물리 핀 16: 능동 부저 (DigitalOutputDevice)
 
-# 12V 전원 -> DC 4.5V 액추에이터 보호용 소프트웨어 PWM 클램핑 상수
-MAX_SAFE_DUTY = 0.42          # 상시 최대 듀티 상한 (42%) — 절대 풀듀티(1.0) 인가 금지
+# 12V 전원 + IRF520N 게이트 강하 고려 PWM 상한 및 킥스타트 상수
+PWM_FREQUENCY = 200           # IRF520N 스위칭 손실 저감용 PWM 주파수 (200Hz)
+MAX_SAFE_DUTY = 0.55          # 상시 최대 듀티 상한 (55%) — 절대 풀듀티(1.0) 인가 금지
 KICKSTART_DUTY = 0.75         # 펌프 정지(0.0) -> 초기 기동 관성 극복용 킥스타트 듀티
 KICKSTART_DURATION_SEC = 0.1  # 킥스타트 유지 시간 (0.1초)
 
 # AUTO 모드 감도별 최소 출력 비율 (0.0~1.0 정규화, 실제 듀티는 MAX_SAFE_DUTY로 스케일링)
 SENSITIVITY_MIN_POWER = {
-    SensitivityLevel.LOW.value: 0.40,
-    SensitivityLevel.MEDIUM.value: 0.60,
-    SensitivityLevel.HIGH.value: 0.80,
+    SensitivityLevel.LOW.value: 0.80,
+    SensitivityLevel.MEDIUM.value: 0.90,
+    SensitivityLevel.HIGH.value: 1.00,
 }
 
 
@@ -59,8 +60,8 @@ class PneumaticHardwareController:
         self.gpio_backend = _init_pin_factory()
 
         # 액추에이터 및 알림/안전 장치 초기화 (펌프/밸브 모두 PWMOutputDevice, .on() 호출 금지)
-        self.pump = PWMOutputDevice(PIN_PUMP_PWM, initial_value=0.0, frequency=1000)
-        self.valve = PWMOutputDevice(PIN_VALVE_PWM, initial_value=0.0, frequency=1000)
+        self.pump = PWMOutputDevice(PIN_PUMP_PWM, initial_value=0.0, frequency=PWM_FREQUENCY)
+        self.valve = PWMOutputDevice(PIN_VALVE_PWM, initial_value=0.0, frequency=PWM_FREQUENCY)
         self.buzzer = DigitalOutputDevice(PIN_BUZZER, active_high=True, initial_value=False)
         self.estop_button = Button(PIN_ESTOP_BTN, pull_up=True, bounce_time=0.05)
 
@@ -281,6 +282,7 @@ class PneumaticHardwareController:
 
     def set_auto_target(self, target_fsr: int) -> Dict[str, Any]:
         """POST /api/control/auto: 목표 FSR 압력값으로 폐루프 자동 모드 시작."""
+        events_to_emit: list[tuple[str, Dict[str, Any]]] = []
         with self._lock:
             if self._emergency_locked:
                 raise PermissionError("EMERGENCY_STOP 상태에서는 AUTO 모드로 전환할 수 없습니다.")
@@ -293,16 +295,25 @@ class PneumaticHardwareController:
             self._mode = SocketMode.AUTO
             self._manual_command = None
             self._auto_relief_active = False
+            self._apply_auto_control_locked(
+                self._last_avg_pressure,
+                thresholds["tolerance"],
+                thresholds["sensitivity"],
+                events_to_emit,
+            )
             self._last_message = f"자동 압력 제어 시작 (target_fsr={target_fsr})"
             status_payload = self._emit_status_locked("AUTO_CONTROL_START")
             result = self.get_status_dict()
 
+        for event_type, payload in events_to_emit:
+            self._emit(event_type, payload)
         self._emit("SYSTEM_STATUS", status_payload)
         return result
 
     # --- 프론트엔드 v1 API 지원 메서드 ---
 
     def set_mode(self, mode: SocketMode, reason: str = "API_MODE_CHANGE") -> None:
+        events_to_emit: list[tuple[str, Dict[str, Any]]] = []
         with self._lock:
             if self._emergency_locked and mode == SocketMode.AUTO:
                 raise PermissionError("EMERGENCY_STOP 상태에서는 AUTO 모드로 전환할 수 없습니다.")
@@ -313,11 +324,21 @@ class PneumaticHardwareController:
                 self._set_pump_duty_locked(0.0)
                 self._set_valve_open_locked(False)
                 self._state = SystemState.IDLE
-            elif mode == SocketMode.AUTO and self._target_pressure is None:
-                self._target_pressure = self._last_avg_pressure or 1500
+            elif mode == SocketMode.AUTO and not self._emergency_locked:
+                if self._target_pressure is None:
+                    self._target_pressure = self._last_avg_pressure if self._last_avg_pressure > 0 else 1500
+                thresholds = self.store.get_thresholds()
+                self._apply_auto_control_locked(
+                    self._last_avg_pressure,
+                    thresholds["tolerance"],
+                    thresholds["sensitivity"],
+                    events_to_emit,
+                )
             self._last_message = f"모드 전환: {mode.value}"
             status_payload = self._emit_status_locked(reason)
 
+        for event_type, payload in events_to_emit:
+            self._emit(event_type, payload)
         self._emit("SYSTEM_STATUS", status_payload)
 
     def start_manual_adjust(self, action: AdjustAction, target_pressure: int) -> tuple[int, str]:
@@ -358,6 +379,7 @@ class PneumaticHardwareController:
                 events_to_emit.append(("SYSTEM_STATUS", self._emit_status_locked("MANUAL_ADJUST_HOLD")))
                 result = (cmd_id, "COMPLETED")
             else:
+                self._target_pressure = target_pressure
                 self._manual_command = {
                     "command_id": cmd_id,
                     "action": action.value,
@@ -506,43 +528,55 @@ class PneumaticHardwareController:
                         )
                         self._manual_command = None
 
-                # 3. AUTO 모드 폐루프 압력 유지 (최대 듀티 0.42 클램핑 적용)
+                # 3. AUTO 모드 폐루프 압력 유지 (최대 듀티 MAX_SAFE_DUTY 클램핑 적용)
                 elif self._mode == SocketMode.AUTO and self._target_pressure is not None:
-                    low_bound = self._target_pressure - tolerance
-                    high_bound = self._target_pressure + tolerance
-                    min_power = SENSITIVITY_MIN_POWER.get(sensitivity, 0.60)
-
-                    if avg_pressure < low_bound:
-                        ratio = (self._target_pressure - avg_pressure) / max(1, self._target_pressure)
-                        norm_power = min(1.0, max(min_power, ratio))
-                        self._set_valve_open_locked(False)
-                        self._set_pump_duty_locked(norm_power * MAX_SAFE_DUTY)
-                        self._state = SystemState.INFLATING
-                    elif avg_pressure > high_bound:
-                        self._set_pump_duty_locked(0.0)
-                        self._set_valve_open_locked(True)
-                        self._state = SystemState.DEFLATING
-                    else:
-                        if self._state in (SystemState.INFLATING, SystemState.DEFLATING):
-                            prev_action = "INFLATE" if self._state == SystemState.INFLATING else "DEFLATE"
-                            self.store.add_socket_log("AUTO", prev_action, self._target_pressure, avg_pressure)
-                            events_to_emit.append(
-                                (
-                                    "SOCKET_ADJUSTED",
-                                    {
-                                        "action": prev_action,
-                                        "before_pressure": self._target_pressure,
-                                        "after_pressure": avg_pressure,
-                                        "trigger": "AUTO",
-                                    },
-                                )
-                            )
-                        self._set_pump_duty_locked(0.0)
-                        self._set_valve_open_locked(False)
-                        self._state = SystemState.HOLDING
+                    self._apply_auto_control_locked(avg_pressure, tolerance, sensitivity, events_to_emit)
 
         for event_type, payload in events_to_emit:
             self._emit(event_type, payload)
+
+    def _apply_auto_control_locked(
+        self,
+        avg_pressure: int,
+        tolerance: int,
+        sensitivity: str,
+        events_to_emit: list[tuple[str, Dict[str, Any]]],
+    ) -> None:
+        """AUTO 모드 폐루프 제어: 반드시 self._lock 내부에서 호출."""
+        if self._target_pressure is None or self._emergency_locked:
+            return
+        low_bound = self._target_pressure - tolerance
+        high_bound = self._target_pressure + tolerance
+        min_power = SENSITIVITY_MIN_POWER.get(sensitivity, 0.90)
+
+        if avg_pressure < low_bound:
+            ratio = (self._target_pressure - avg_pressure) / max(1, self._target_pressure)
+            norm_power = min(1.0, max(min_power, ratio))
+            self._set_valve_open_locked(False)
+            self._set_pump_duty_locked(norm_power * MAX_SAFE_DUTY)
+            self._state = SystemState.INFLATING
+        elif avg_pressure > high_bound:
+            self._set_pump_duty_locked(0.0)
+            self._set_valve_open_locked(True)
+            self._state = SystemState.DEFLATING
+        else:
+            if self._state in (SystemState.INFLATING, SystemState.DEFLATING):
+                prev_action = "INFLATE" if self._state == SystemState.INFLATING else "DEFLATE"
+                self.store.add_socket_log("AUTO", prev_action, self._target_pressure, avg_pressure)
+                events_to_emit.append(
+                    (
+                        "SOCKET_ADJUSTED",
+                        {
+                            "action": prev_action,
+                            "before_pressure": self._target_pressure,
+                            "after_pressure": avg_pressure,
+                            "trigger": "AUTO",
+                        },
+                    )
+                )
+            self._set_pump_duty_locked(0.0)
+            self._set_valve_open_locked(False)
+            self._state = SystemState.HOLDING
 
     def set_calibration_target(self, baseline_fsr: List[int]) -> None:
         with self._lock:

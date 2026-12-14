@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -47,15 +48,27 @@ class UFitStore:
             "sensitivity": "MEDIUM",
         }
 
-        try:
-            self._ensure_database()
-            self._conn = self._connect(with_db=True)
-            self._init_tables()
-            logger.info("MySQL(pymysql) 저장소 초기화 완료 (%s:%s/%s)", self.host, self.port, self.database)
-        except Exception as exc:
+        retries = max(1, int(os.getenv("MYSQL_CONNECT_RETRIES", "1")))
+        retry_delay = max(0.1, float(os.getenv("MYSQL_CONNECT_RETRY_DELAY", "1.0")))
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, retries + 1):
+            try:
+                self._ensure_database()
+                self._conn = self._connect(with_db=True)
+                self._init_tables()
+                logger.info("MySQL(pymysql) 저장소 초기화 완료 (%s:%s/%s)", self.host, self.port, self.database)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < retries:
+                    logger.info("MySQL 연결 대기 중 (%d/%d): %s", attempt, retries, exc)
+                    time.sleep(retry_delay)
+
+        if last_exc is not None:
             self._memory_mode = True
             self._conn = None
-            logger.warning("MySQL 연결 실패(%s) -> 인메모리 폴백 모드로 동작합니다.", exc)
+            logger.warning("MySQL 연결 실패(%s) -> 인메모리 폴백 모드로 동작합니다.", last_exc)
 
     def _connect(self, with_db: bool = True) -> pymysql.connections.Connection:
         kwargs: Dict[str, Any] = {
