@@ -18,7 +18,8 @@ PIN_BUZZER = 23        # 물리 핀 16: 능동 부저 (DigitalOutputDevice)
 
 # 12V 전원 + IRF520N 게이트 강하 고려 PWM 상한 및 킥스타트 상수
 PWM_FREQUENCY = 200           # IRF520N 스위칭 손실 저감용 PWM 주파수 (200Hz)
-MAX_SAFE_DUTY = 0.55          # 상시 최대 듀티 상한 (55%) — 절대 풀듀티(1.0) 인가 금지
+MAX_SAFE_DUTY = 0.55          # 펌프 상시 최대 듀티 상한 (55%) — 절대 풀듀티(1.0) 인가 금지
+VALVE_OPEN_DUTY = 1.0         # IRF520N 3.3V 게이트 강하 및 솔레노이드 채터링 방지용 개방 듀티 (실장비 검증)
 KICKSTART_DUTY = 0.75         # 펌프 정지(0.0) -> 초기 기동 관성 극복용 킥스타트 듀티
 KICKSTART_DURATION_SEC = 0.1  # 킥스타트 유지 시간 (0.1초)
 
@@ -150,8 +151,8 @@ class PneumaticHardwareController:
             self.pump.value = clamped
 
     def _set_valve_open_locked(self, open_valve: bool) -> None:
-        """솔레노이드 밸브 PWM 제어: 개방 시 MAX_SAFE_DUTY(0.42), 폐쇄 시 0.0."""
-        self.valve.value = MAX_SAFE_DUTY if open_valve else 0.0
+        """솔레노이드 밸브 PWM 제어: 개방 시 VALVE_OPEN_DUTY(1.0), 폐쇄 시 0.0."""
+        self.valve.value = VALVE_OPEN_DUTY if open_valve else 0.0
 
     def _emit(self, event_type: str, payload: Dict[str, Any]) -> None:
         if self._on_event:
@@ -268,7 +269,7 @@ class PneumaticHardwareController:
                 self._set_pump_duty_locked(0.0)
                 self._set_valve_open_locked(True)
                 self._state = SystemState.DEFLATING
-                self._last_message = f"솔레노이드 밸브 개방 (duty={MAX_SAFE_DUTY})"
+                self._last_message = f"솔레노이드 밸브 개방 (duty={VALVE_OPEN_DUTY})"
             else:
                 self._set_valve_open_locked(False)
                 self._state = SystemState.INFLATING if self._pump_target_duty > 0.0 else SystemState.IDLE
