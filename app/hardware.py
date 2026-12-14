@@ -3,17 +3,16 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-from gpiozero import Button, Device, DigitalOutputDevice, PWMOutputDevice
+from gpiozero import Device, DigitalOutputDevice, PWMOutputDevice
 
 from app.schemas import AdjustAction, SensitivityLevel, SocketMode, SystemState
 from app.store import UFitStore
 
 logger = logging.getLogger(__name__)
 
-# 핀맵 정의 (BCM 번호 기준)
+# 핀맵 정의 (BCM 번호 기준) — GPIO 22는 미사용 (FE에서 비상정지/하드리셋 제어)
 PIN_PUMP_PWM = 17      # 물리 핀 11: 에어 펌프 (PWMOutputDevice, 200Hz)
 PIN_VALVE_PWM = 27     # 물리 핀 13: 솔레노이드 밸브 NO (PWMOutputDevice, 200Hz — 0.0=열림, 1.0=닫힘)
-PIN_ESTOP_BTN = 22     # 물리 핀 15: 비상정지 버튼 (내부 풀업, GND 연결 시 눌림)
 PIN_BUZZER = 23        # 물리 핀 16: 능동 부저 (DigitalOutputDevice)
 
 # 12V 전원 + IRF520N 게이트 강하 고려 PWM 상한 및 킥스타트 상수
@@ -61,11 +60,10 @@ class PneumaticHardwareController:
         self._is_esp32_connected = is_esp32_connected
         self.gpio_backend = _init_pin_factory()
 
-        # 액추에이터 및 알림/안전 장치 초기화 (펌프/밸브 모두 PWMOutputDevice, .on() 호출 금지)
+        # 액추에이터 및 알림 장치 초기화 (펌프/밸브 모두 PWMOutputDevice, .on() 호출 금지)
         self.pump = PWMOutputDevice(PIN_PUMP_PWM, initial_value=0.0, frequency=PWM_FREQUENCY)
         self.valve = PWMOutputDevice(PIN_VALVE_PWM, initial_value=0.0, frequency=PWM_FREQUENCY)
         self.buzzer = DigitalOutputDevice(PIN_BUZZER, active_high=True, initial_value=False)
-        self.estop_button = Button(PIN_ESTOP_BTN, pull_up=True, bounce_time=0.05)
 
         self._state: SystemState = SystemState.IDLE
         self._mode: SocketMode = SocketMode.MANUAL
@@ -90,9 +88,6 @@ class PneumaticHardwareController:
         if latest_cal and latest_cal.get("baseline_fsr"):
             vals = latest_cal["baseline_fsr"]
             self._target_pressure = int(sum(vals) / len(vals))
-
-        # 하드웨어 비상정지/리셋 버튼 인터럽트 등록 (최우선 순위)
-        self.estop_button.when_pressed = self._handle_hardware_estop
 
     # --- 저수준 안전 PWM 출력 헬퍼 (반드시 self._lock 내부에서 호출) ---
 
@@ -175,19 +170,11 @@ class PneumaticHardwareController:
             "valve_duty": round(float(self.valve.value), 4),
             "buzzer_active": bool(self.buzzer.value),
             "emergency_stop_locked": self._emergency_locked,
-            "estop_button_pressed": bool(self.estop_button.is_pressed),
+            "estop_button_pressed": False,
             "reason": reason,
         }
 
     # --- 비상정지 및 인터락 ---
-
-    def _handle_hardware_estop(self) -> None:
-        with self._lock:
-            locked = self._emergency_locked
-        if locked:
-            self.reset_emergency_stop()
-        else:
-            self.trigger_emergency_stop("하드웨어 비상정지 버튼(GPIO 22) 작동")
 
     def trigger_emergency_stop(self, reason: str = "비상정지 작동") -> None:
         """즉시 펌프(GPIO 17) 0.0 차단, 밸브(GPIO 27) 0.42 개방(배기), 부저(GPIO 23) 경고음 및 EMERGENCY_STOP 잠금."""
@@ -595,7 +582,7 @@ class PneumaticHardwareController:
                 "valve_open": bool(self.valve.value == 0.0),
                 "buzzer_active": bool(self.buzzer.value),
                 "emergency_stop_locked": self._emergency_locked,
-                "estop_button_pressed": bool(self.estop_button.is_pressed),
+                "estop_button_pressed": False,
                 "target_pressure": self._target_pressure,
                 "last_avg_pressure": self._last_avg_pressure,
                 "gpio_backend": self.gpio_backend,
@@ -610,4 +597,3 @@ class PneumaticHardwareController:
             self.pump.close()
             self.valve.close()
             self.buzzer.close()
-            self.estop_button.close()
