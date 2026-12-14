@@ -18,9 +18,9 @@ PIN_BUZZER = 23        # 물리 핀 16: 능동 부저 (DigitalOutputDevice)
 # 12V 전원 + IRF520N 게이트 강하 고려 PWM 상한 및 킥스타트 상수
 PWM_FREQUENCY = 200           # IRF520N 스위칭 손실 저감용 PWM 주파수 (200Hz)
 MAX_SAFE_DUTY = 0.55          # 펌프 상시 최대 듀티 상한 (55%) — 절대 풀듀티(1.0) 인가 금지
-VALVE_OPEN_DUTY = 0.0         # 솔레노이드 전원 차단 시 열림(배기)
-VALVE_CLOSED_DUTY = 1.0       # 솔레노이드 전원 공급 시 막힘(밀폐)
-KICKSTART_DUTY = 0.75         # 펌프 정지(0.0) -> 초기 기동 관성 극복용 킥스타트 듀티
+VALVE_OPEN_DUTY = 0.0         # 솔레노이드 전원 차단 시 열림(배기, 발열 0)
+VALVE_CLOSED_DUTY = 0.42      # 솔레노이드 DC 4.5V 정격 보호용 상시 유지 듀티 상한 (42%) — 절대 1.0 연속 인가 금지
+KICKSTART_DUTY = 0.75         # 펌프/밸브 정지(0.0) -> 초기 기동/흡인용 0.1초 킥스타트 듀티
 KICKSTART_DURATION_SEC = 0.1  # 킥스타트 유지 시간 (0.1초)
 OVER_PRESSURE_DEBOUNCE_COUNT = 5  # 단일 ADC 노이즈 스파이크 방지용 연속 초과 횟수 (50ms * 5 = 250ms)
 
@@ -79,11 +79,15 @@ class PneumaticHardwareController:
         self._prev_tact_switch: bool = False
         self._last_message: Optional[str] = None
 
-        # 펌프 킥스타트 상태 관리
+        # 펌프/밸브 킥스타트 상태 관리
         self._pump_target_duty: float = 0.0
         self._kickstart_timer: Optional[threading.Timer] = None
         self._kickstart_gen: int = 0
         self._kickstart_active: bool = False
+        self._valve_target_duty: float = 0.0
+        self._valve_kickstart_timer: Optional[threading.Timer] = None
+        self._valve_kickstart_gen: int = 0
+        self._valve_kickstart_active: bool = False
 
         # 저장된 캘리브레이션이 있으면 초기 목표 압력으로 로드
         latest_cal = self.store.get_latest_calibration()
@@ -146,9 +150,45 @@ class PneumaticHardwareController:
         elif not self._kickstart_active:
             self.pump.value = clamped
 
+    def _cancel_valve_kickstart_locked(self) -> None:
+        self._valve_kickstart_gen += 1
+        self._valve_kickstart_active = False
+        if self._valve_kickstart_timer is not None:
+            self._valve_kickstart_timer.cancel()
+            self._valve_kickstart_timer = None
+
+    def _finish_valve_kickstart(self, gen: int) -> None:
+        with self._lock:
+            if self._valve_kickstart_gen != gen:
+                return
+            self._valve_kickstart_active = False
+            self._valve_kickstart_timer = None
+            if self._emergency_locked or self._valve_target_duty <= 0.0:
+                self.valve.value = 0.0
+            else:
+                self.valve.value = self._valve_target_duty
+
     def _set_valve_open_locked(self, open_valve: bool) -> None:
-        """솔레노이드 밸브 PWM 제어 (NO 2채널): 개방 시 0.0(전원 차단), 폐쇄 시 1.0(전원 공급)."""
-        self.valve.value = VALVE_OPEN_DUTY if open_valve else VALVE_CLOSED_DUTY
+        """솔레노이드 밸브 PWM 제어 (4.5V 정격 보호): 개방 시 0.0, 폐쇄 시 0.1초 0.75 흡인 후 0.42 유지."""
+        if open_valve or self._emergency_locked:
+            self._cancel_valve_kickstart_locked()
+            self._valve_target_duty = 0.0
+            self.valve.value = VALVE_OPEN_DUTY
+            return
+
+        was_open = self._valve_target_duty <= 0.0 and not self._valve_kickstart_active
+        self._valve_target_duty = VALVE_CLOSED_DUTY
+        if was_open:
+            self._cancel_valve_kickstart_locked()
+            gen = self._valve_kickstart_gen
+            self._valve_kickstart_active = True
+            self.valve.value = KICKSTART_DUTY
+            timer = threading.Timer(KICKSTART_DURATION_SEC, self._finish_valve_kickstart, args=(gen,))
+            timer.daemon = True
+            self._valve_kickstart_timer = timer
+            timer.start()
+        elif not self._valve_kickstart_active:
+            self.valve.value = VALVE_CLOSED_DUTY
 
     def _emit(self, event_type: str, payload: Dict[str, Any]) -> None:
         if self._on_event:
@@ -196,14 +236,14 @@ class PneumaticHardwareController:
         self._emit("SYSTEM_STATUS", status_payload)
 
     def reset_emergency_stop(self) -> tuple[bool, str]:
-        """명시적 리셋 API 또는 GPIO 22 버튼 호출 시 비상정지 인터락 해제 및 액추에이터 안전 초기화."""
+        """명시적 리셋 API 호출 시 비상정지 인터락 해제 및 액추에이터 안전 초기화 (IDLE 시 코일 발열 방지를 위해 0.0)."""
         with self._lock:
             self.buzzer.off()
-            self._set_valve_open_locked(False)
             self._set_pump_duty_locked(0.0)
             self._emergency_locked = False
             self._auto_relief_active = False
             self._overpressure_streak = 0
+            self._set_valve_open_locked(True)
             self._manual_command = None
             self._state = SystemState.IDLE
             self._last_message = "비상정지 해제 및 시스템 초기화 완료"
@@ -313,7 +353,7 @@ class PneumaticHardwareController:
             self._auto_relief_active = False
             if mode == SocketMode.MANUAL and not self._emergency_locked:
                 self._set_pump_duty_locked(0.0)
-                self._set_valve_open_locked(False)
+                self._set_valve_open_locked(True)
                 self._state = SystemState.IDLE
             elif mode == SocketMode.AUTO and not self._emergency_locked:
                 if self._target_pressure is None:
