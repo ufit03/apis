@@ -12,14 +12,15 @@ logger = logging.getLogger(__name__)
 
 # 핀맵 정의 (BCM 번호 기준)
 PIN_PUMP_PWM = 17      # 물리 핀 11: 에어 펌프 (PWMOutputDevice, 200Hz)
-PIN_VALVE_PWM = 27     # 물리 핀 13: 솔레노이드 밸브 NC (PWMOutputDevice, 200Hz)
+PIN_VALVE_PWM = 27     # 물리 핀 13: 솔레노이드 밸브 NO (PWMOutputDevice, 200Hz — 0.0=열림, 1.0=닫힘)
 PIN_ESTOP_BTN = 22     # 물리 핀 15: 비상정지 버튼 (내부 풀업, GND 연결 시 눌림)
 PIN_BUZZER = 23        # 물리 핀 16: 능동 부저 (DigitalOutputDevice)
 
 # 12V 전원 + IRF520N 게이트 강하 고려 PWM 상한 및 킥스타트 상수
 PWM_FREQUENCY = 200           # IRF520N 스위칭 손실 저감용 PWM 주파수 (200Hz)
 MAX_SAFE_DUTY = 0.55          # 펌프 상시 최대 듀티 상한 (55%) — 절대 풀듀티(1.0) 인가 금지
-VALVE_OPEN_DUTY = 1.0         # IRF520N 3.3V 게이트 강하 및 솔레노이드 채터링 방지용 개방 듀티 (실장비 검증)
+VALVE_OPEN_DUTY = 0.0         # 솔레노이드 전원 차단 시 열림(배기)
+VALVE_CLOSED_DUTY = 1.0       # 솔레노이드 전원 공급 시 막힘(밀폐)
 KICKSTART_DUTY = 0.75         # 펌프 정지(0.0) -> 초기 기동 관성 극복용 킥스타트 듀티
 KICKSTART_DURATION_SEC = 0.1  # 킥스타트 유지 시간 (0.1초)
 
@@ -151,8 +152,8 @@ class PneumaticHardwareController:
             self.pump.value = clamped
 
     def _set_valve_open_locked(self, open_valve: bool) -> None:
-        """솔레노이드 밸브 PWM 제어: 개방 시 VALVE_OPEN_DUTY(1.0), 폐쇄 시 0.0."""
-        self.valve.value = VALVE_OPEN_DUTY if open_valve else 0.0
+        """솔레노이드 밸브 PWM 제어 (NO 2채널): 개방 시 0.0(전원 차단), 폐쇄 시 1.0(전원 공급)."""
+        self.valve.value = VALVE_OPEN_DUTY if open_valve else VALVE_CLOSED_DUTY
 
     def _emit(self, event_type: str, payload: Dict[str, Any]) -> None:
         if self._on_event:
@@ -246,7 +247,7 @@ class PneumaticHardwareController:
                 self._last_message = f"펌프 구동 (power={power:.2f}, target_duty={target_duty:.3f})"
             else:
                 self._set_pump_duty_locked(0.0)
-                self._state = SystemState.DEFLATING if self.valve.value > 0.0 else SystemState.IDLE
+                self._state = SystemState.DEFLATING if self.valve.value == 0.0 else SystemState.IDLE
                 self._last_message = "펌프 정지"
 
             status_payload = self._emit_status_locked("MANUAL_PUMP_CONTROL")
@@ -256,7 +257,7 @@ class PneumaticHardwareController:
         return result
 
     def set_valve(self, open_valve: bool) -> Dict[str, Any]:
-        """POST /api/control/valve: open=True 시 0.42 듀티 개방, open=False 시 0.0 폐쇄."""
+        """POST /api/control/valve: open=True 시 0.0 개방(전원 차단), open=False 시 1.0 폐쇄(전원 공급)."""
         with self._lock:
             if self._emergency_locked:
                 raise PermissionError("EMERGENCY_STOP 상태입니다. /api/reset 후 밸브를 제어하세요.")
@@ -273,7 +274,7 @@ class PneumaticHardwareController:
             else:
                 self._set_valve_open_locked(False)
                 self._state = SystemState.INFLATING if self._pump_target_duty > 0.0 else SystemState.IDLE
-                self._last_message = "솔레노이드 밸브 폐쇄 (duty=0.0)"
+                self._last_message = f"솔레노이드 밸브 폐쇄 (duty={VALVE_CLOSED_DUTY})"
 
             status_payload = self._emit_status_locked("MANUAL_VALVE_CONTROL")
             result = self.get_status_dict()
@@ -446,7 +447,7 @@ class PneumaticHardwareController:
                 was_active = (
                     not self._auto_relief_active
                     or self.pump.value > 0.0
-                    or self.valve.value <= 0.0
+                    or self.valve.value > 0.0
                     or self._mode == SocketMode.AUTO
                 )
                 self._auto_relief_active = True
@@ -592,7 +593,7 @@ class PneumaticHardwareController:
                 "pump_target_duty": round(self._pump_target_duty, 4),
                 "pump_power": round(self._pump_target_duty / MAX_SAFE_DUTY, 3) if MAX_SAFE_DUTY > 0 else 0.0,
                 "valve_duty": round(float(self.valve.value), 4),
-                "valve_open": bool(self.valve.value > 0.0),
+                "valve_open": bool(self.valve.value == 0.0),
                 "buzzer_active": bool(self.buzzer.value),
                 "emergency_stop_locked": self._emergency_locked,
                 "estop_button_pressed": bool(self.estop_button.is_pressed),
@@ -605,7 +606,7 @@ class PneumaticHardwareController:
     def close(self) -> None:
         with self._lock:
             self._set_pump_duty_locked(0.0)
-            self._set_valve_open_locked(False)
+            self._set_valve_open_locked(True)
             self.buzzer.off()
             self.pump.close()
             self.valve.close()
